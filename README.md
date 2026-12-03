@@ -67,7 +67,7 @@ git clone https://github.com/paulalsop/antigravity-colab-gpu.git ~/.gemini/confi
 | `colab_start_gpu` | Starts or reuses a `T4`, `L4`, `A100`, `G4`, `H100`, `V5E1`, `V6E1`, or `CPU` runtime. |
 | `colab_stop_gpu` | Immediately terminates and unassigns one or all runtimes to stop CU consumption. |
 | `colab_execute` | Runs stateful Python / `!shell` code in `/content` and captures stdout, stderr, errors, and plot images. |
-| `colab_files` | Lists, uploads, downloads, or deletes files in the remote runtime (`/content`). |
+| `colab_files` | Lists, uploads, downloads, or deletes files in the remote runtime (paths relative to `/`, e.g. `content/train.py`). |
 
 ### App-Only Tools (`visibility: ["app"]`, hidden from LLM)
 

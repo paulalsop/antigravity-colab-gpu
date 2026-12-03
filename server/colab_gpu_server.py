@@ -64,7 +64,7 @@ from colab_cli.client import (
 from colab_cli.contents import ContentsClient
 from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState, StateStore, make_private, private_opener
-from colab_cli.utils import get_status_code, is_terminal_error, render_display_data
+from colab_cli.utils import get_status_code, is_terminal_error
 
 # Keep stdout strictly clean for MCP JSON-RPC stdio transport.
 logging.basicConfig(
@@ -978,17 +978,37 @@ class ColabManager:
         errors: list[dict[str, Any]] = []
         saved_images: list[str] = []
 
+        def _as_str(val: Any) -> str:
+            if isinstance(val, list):
+                return "".join(str(x) for x in val)
+            return str(val)
+
+        def _extract_display_text(data: dict[str, Any]) -> Optional[str]:
+            if data.get("text/markdown"):
+                return _as_str(data["text/markdown"]).strip()
+            if data.get("text/plain"):
+                return _as_str(data["text/plain"]).strip()
+            if data.get("text/html"):
+                html_str = _as_str(data["text/html"])
+                try:
+                    import html2text
+
+                    return html2text.html2text(html_str).strip()
+                except Exception:
+                    return html_str.strip()
+            return None
+
         for out in raw_outputs:
             otype = out.get("output_type")
             if otype == "stream":
-                text = out.get("text", "")
+                text = _as_str(out.get("text", ""))
                 if out.get("name") == "stderr":
                     stderr_parts.append(text)
                 else:
                     stdout_parts.append(text)
             elif "data" in out:
                 data = out["data"]
-                rendered = render_display_data(data)
+                rendered = _extract_display_text(data)
                 if rendered:
                     result_parts.append(rendered)
                 for mime, ext in (("image/png", "png"), ("image/jpeg", "jpg")):
@@ -996,7 +1016,7 @@ class ColabManager:
                         img_name = f"colab_{s.name}_{int(time.time())}_{uuid.uuid4().hex[:6]}.{ext}"
                         img_path = self.outputs_dir / img_name
                         try:
-                            img_path.write_bytes(base64.b64decode(data[mime]))
+                            img_path.write_bytes(base64.b64decode(_as_str(data[mime])))
                             saved_images.append(str(img_path))
                         except Exception as exc:
                             logger.warning("Failed saving display image: %s", exc)
@@ -1360,7 +1380,8 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
         title="Manage Colab Runtime Files",
         description=(
             "List, upload, download, or delete files inside a running Google Colab runtime "
-            "(relative to /content). Actions: 'list', 'upload', 'download', 'delete'."
+            "(paths are relative to the container root '/', so Colab's /content directory is 'content/...', "
+            "e.g. remote_path='content/train.py'). Actions: 'list', 'upload', 'download', 'delete'."
         ),
     )
     async def colab_files(

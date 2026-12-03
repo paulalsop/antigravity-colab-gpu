@@ -31,7 +31,7 @@ Use the MCP tools provided by the `colab-gpu` server (`colab-gpu_colab-gpu`):
 
 ## 3. Running Code and Syncing Files
 - Use `colab_execute` for stateful Python or IPython shell commands (`!nvidia-smi`, `!pip install ...`). Working directory defaults to `/content`.
-- Use `colab_files` (`list`, `upload`, `download`, `delete`) to transfer local scripts, configs, or output artifacts between the workspace and `/content`.
+- Use `colab_files` (`list`, `upload`, `download`, `delete`) to transfer local scripts, configs, or output artifacts. Paths are relative to the container root `/`, so prefix with `content/` (e.g., `content/train.py`) to target Colab's `/content` working directory.
 - Remember long tasks: pass an appropriate idle `timeout` (in seconds) when training or downloading large model weights.
 
 ## 4. Preventing Idle Compute Unit Burn
