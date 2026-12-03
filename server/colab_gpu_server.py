@@ -766,6 +766,10 @@ class ColabManager:
                     }
 
         name = (session_name or f"{acc.value.lower()}-{uuid.uuid4().hex[:4]}").strip()
+        # Keep total retry budget comfortably below typical 3-minute MCP tool timeouts.
+        os.environ.setdefault("COLAB_CLI_ASSIGN_RETRIES", "1")
+        os.environ.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
+        os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "45")
         try:
             res = client.assign(
                 uuid.uuid4(),
@@ -785,6 +789,15 @@ class ColabManager:
                     f"Colab rejected accelerator '{acc.value}' (HTTP 400). "
                     "Your account may lack quota/entitlement or this GPU is currently unavailable. "
                     "Try another accelerator such as L4, T4, A100, or G4."
+                ) from exc
+            if code in (502, 503, 504):
+                raise RuntimeError(
+                    f"Colab gateway returned HTTP {code} (Service Unavailable) while allocating '{acc.value}'. "
+                    "This is a known upstream Colab /tun/m/assign capacity or 30s gateway timeout issue "
+                    "(see googlecolab/google-colab-cli#292). Workarounds: "
+                    "(1) try 'T4' or another accelerator, or "
+                    "(2) connect a GPU runtime in https://colab.research.google.com and call colab_status — "
+                    "this plugin automatically adopts active web runtimes."
                 ) from exc
             raise RuntimeError(f"Colab API error ({code}): {exc}") from exc
 
