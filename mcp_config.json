@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "colab-gpu": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/colab-gpu-server",
+        "--data_dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

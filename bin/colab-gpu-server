@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+VENV_PY="${PLUGIN_ROOT}/server/.venv/bin/python"
+
+if [[ -x "${VENV_PY}" ]]; then
+  exec "${VENV_PY}" \
+    "${PLUGIN_ROOT}/server/colab_gpu_server.py" \
+    --ui_html="${PLUGIN_ROOT}/ui/dist/app.html" \
+    "$@"
+fi
+
+if command -v uv >/dev/null 2>&1; then
+  exec uv run --project "${PLUGIN_ROOT}/server" \
+    python "${PLUGIN_ROOT}/server/colab_gpu_server.py" \
+    --ui_html="${PLUGIN_ROOT}/ui/dist/app.html" \
+    "$@"
+fi
+
+echo "colab-gpu-server: neither server/.venv nor 'uv' was found. Install uv or run ./install.sh." >&2
+exit 1

@@ -1,0 +1,25 @@
+# Python
+server/.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Node
+ui/node_modules/
+npm-debug.log*
+
+# Local secrets & runtime state (never commit!)
+oauth_token.json
+profile.json
+sessions.json
+*.lock.tmp
+outputs/
+.env
+.env.*
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

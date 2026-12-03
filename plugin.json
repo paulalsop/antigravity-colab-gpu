@@ -1,0 +1,18 @@
+{
+  "name": "colab-gpu",
+  "displayName": "Colab GPU",
+  "version": "0.1.0",
+  "description": "Connect Antigravity to Google Colab cloud GPUs (T4, L4, A100, G4 RTX PRO 6000, H100, TPU) with one-click browser OAuth login, live Compute Units monitoring, remote code execution, and file sync.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "paulalsop",
+    "url": "https://github.com/paulalsop"
+  },
+  "homepage": "https://github.com/paulalsop/antigravity-colab-gpu",
+  "repository": "https://github.com/paulalsop/antigravity-colab-gpu",
+  "suggestedPrompts": [
+    "打开 Colab GPU 面板并登录我的 Google 账号",
+    "查看我剩余的 Colab 算力单元和当前活跃 GPU",
+    "启动一台 A100 GPU 并运行 nvidia-smi 检查显存"
+  ]
+}
