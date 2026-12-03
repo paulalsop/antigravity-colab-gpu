@@ -1,39 +1,46 @@
 ---
 name: colab-gpu
 description: >-
-  Run Python, ML training, inference, and shell workloads on Google Colab cloud
-  GPUs/TPUs (T4, L4, A100, G4 RTX PRO 6000 96GB, H100, TPU v5e/v6e) through the
-  colab-gpu MCP App plugin. Use whenever the user wants to log in to Colab,
-  check Compute Units, start/stop a cloud GPU, execute code remotely, or sync
-  files with Colab.
+  Run Python, ML training, LLM inference gateways (vLLM + Claude Code), and shell
+  workloads on Google Colab cloud GPUs/TPUs (T4, L4, A100, G4 RTX PRO 6000 96GB,
+  H100, TPU v5e/v6e) through the colab-gpu MCP App plugin. Includes Compute Unit
+  guardrails & auto-release watchdog, detached background jobs, auto-reconnect
+  execution, secret redaction, and live GPU telemetry.
 ---
 
-# Colab GPU Workflow
+# Colab GPU Workflow (v0.2.0)
 
 Use the MCP tools provided by the `colab-gpu` server (`colab-gpu_colab-gpu`):
 
 ## 1. Authentication (Browser OAuth Login)
-- Before allocating hardware, call `colab_status` (or `open_colab_gpu` when the user wants to see the dashboard).
-- If `authenticated` is `false`, call `open_colab_gpu` (or `colab_login`) so the user gets the interactive MCP App panel with the one-click **打开 Google 网页一键登录** button (or direct HTTPS OAuth link in chat).
-- Never ask the user to paste OAuth tokens or secrets into chat; the loopback web login saves credentials directly to private plugin storage (`0600`).
+- Before allocating hardware, call `colab_status` (or `open_colab_gpu` when the user wants the interactive panel).
+- If `authenticated` is `false`, call `open_colab_gpu` or `colab_login` so the user gets the one-click **打开 Google 网页一键登录** button.
+- Never ask the user to paste OAuth tokens or Cloudflare Tunnel tokens into chat when avoidable; users can save tunnel tokens directly in the panel's **LLM 网关** tab (stored mode `0600` in `${PLUGIN_DATA}`).
 
-## 2. Picking and Reusing Hardware
-- Supported accelerators:
-  - `T4` (16 GB VRAM, ~1.1 CU/hr) — lightweight tests & debugging
-  - `L4` (24 GB VRAM, ~1.7 CU/hr) — great price/performance for inference & small fine-tunes
-  - `A100` (40 / 80 GB VRAM, ~5.4–8.5 CU/hr) — heavy training & large models
-  - `G4` (NVIDIA RTX PRO 6000 Blackwell, 96 GB VRAM, ~9–10 CU/hr, Pro+/Ultra) — huge VRAM for unquantized LLMs & rendering
-  - `H100` (80 GB VRAM, ~18+ CU/hr, Pro+/Ultra) — peak training throughput
-  - `V5E1` / `V6E1` — Google TPUs
-  - `CPU` — CPU-only runtime
-- Always keep `reuse_existing=True` (default) when calling `colab_start_gpu` unless the user explicitly asks for a second parallel runtime.
-- If Colab returns HTTP `412` (capacity or too many assignments) or `400` (entitlement/quota), report the exact error and offer an alternative accelerator (e.g., `G4`, `A100`, or `L4`) or stopping an idle runtime.
+## 2. Picking Hardware, 503 Fallbacks & Web Auto-Adopt
+- Supported accelerators: `T4` (16GB), `L4` (24GB), `A100` (40/80GB), `G4` (96GB RTX PRO 6000 Blackwell), `H100` (80GB), `V5E1`, `V6E1`, `CPU`.
+- Keep `reuse_existing=True` (default) to save Compute Units.
+- Pass `fallback_accelerators` (e.g. `["A100", "H100", "L4", "T4"]`) to automatically step down on upstream HTTP `503` / `412` capacity errors.
+- If all CLI assignments return HTTP `503`, guide the user to click **🌐 网页开卡接管** in the panel (or connect in `https://colab.research.google.com`) — the plugin automatically adopts active web runtimes.
 
-## 3. Running Code and Syncing Files
-- Use `colab_execute` for stateful Python or IPython shell commands (`!nvidia-smi`, `!pip install ...`). Working directory defaults to `/content`.
-- Use `colab_files` (`list`, `upload`, `download`, `delete`) to transfer local scripts, configs, or output artifacts. Paths are relative to the container root `/`, so prefix with `content/` (e.g., `content/train.py`) to target Colab's `/content` working directory.
-- Remember long tasks: pass an appropriate idle `timeout` (in seconds) when training or downloading large model weights.
+## 3. Code Execution, Detached Long Jobs & Telemetry
+- `colab_execute` runs stateful Python / `!shell` commands in `/content` with **automatic proxy-token refresh & reconnect retry** and **default secret redaction** (`redact_secrets=True`).
+- For long-running tasks (model downloads, training, vLLM, tunnels) that might exceed 3 minutes, ALWAYS use detached background jobs:
+  - `colab_bg_start(command, name)` — launches in its own process group, returns `job_id` + PID immediately.
+  - `colab_bg_status(job_id, tail=40)` — non-blocking status & log inspection (omit `job_id` to list all jobs).
+  - `colab_bg_stop(job_id)` — cleanly kills that job's process group without disturbing the Jupyter kernel.
+- Use `colab_telemetry` to check live `nvidia-smi` VRAM/utilization/temperature and running services.
+- Use `colab_files` (`list`, `upload`, `download`, `delete`) with paths relative to `/` (e.g. `content/train.py`).
 
-## 4. Preventing Idle Compute Unit Burn
-- Idle Colab runtimes keep consuming Compute Units every hour.
-- Once a requested GPU job finishes (and outputs are downloaded if needed), either call `colab_stop_gpu` directly if the user requested a one-off run, or explicitly remind the user that the GPU is still running and offer to stop it.
+## 4. Two-Tier Release & Compute Unit Guardrails
+- **Clear VRAM only (keep files & GPU)**: call `colab_restart_kernel`.
+- **Stop billing completely**: call `colab_stop_gpu(cleanup_processes=True)` — automatically records a session bill (duration + CU spent).
+- **Prevent runaway CU burn**: configure `colab_guardrails(action="configure", ...)`:
+  - `min_balance_cu`: hard balance floor (e.g. `300`) — watchdog stops all GPUs once remaining CU drops to/below floor.
+  - `max_spend_cu`: per-session budget cap.
+  - `idle_timeout_minutes` or `auto_idle_by_tier=True` (`T4/L4=60m`, `A100/G4/H100=30m`; auto-renewed by live remote proxy requests!).
+  - Use `colab_guardrails(action="extend", extend_minutes=30)` to add grace time.
+
+## 5. One-Click vLLM + Claude Code / OpenAI Serving Gateway
+- Configure a persistent Cloudflare Named Tunnel once via `colab_tunnel_config` (or privately in the panel UI).
+- Call `colab_serve_llm(model_id, served_model_name="claude-opus-4-6")` to launch isolated `/content/vllm-venv` + `vllm serve` + Anthropic/OpenAI dual-protocol proxy (auto `max_tokens` clamping, `x-api-key` + `Bearer` auth) + saved Cloudflare Tunnel as detached background jobs.

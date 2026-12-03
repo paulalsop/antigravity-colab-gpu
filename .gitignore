@@ -13,6 +13,9 @@ npm-debug.log*
 oauth_token.json
 profile.json
 sessions.json
+guardrails.json
+billing_history.json
+tunnel_config.json
 *.lock.tmp
 outputs/
 .env

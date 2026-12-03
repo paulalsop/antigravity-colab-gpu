@@ -66,6 +66,29 @@ from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState, StateStore, make_private, private_opener
 from colab_cli.utils import get_status_code, is_terminal_error
 
+_SERVER_DIR = str(Path(__file__).resolve().parent)
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+
+from guardrails import GuardrailManager, recommended_idle_timeout_minutes  # noqa: E402
+from redaction import redact_secrets  # noqa: E402
+from remote_ops import (  # noqa: E402
+    build_bg_start_script,
+    build_bg_status_script,
+    build_bg_stop_script,
+    build_cleanup_processes_script,
+    build_telemetry_script,
+    parse_marked_json,
+)
+from serving import (  # noqa: E402
+    TunnelConfigStore,
+    build_claude_proxy_source,
+    build_client_snippets,
+    build_vllm_launch_command,
+    infer_parsers,
+    recommend_vllm_defaults,
+)
+
 # Keep stdout strictly clean for MCP JSON-RPC stdio transport.
 logging.basicConfig(
     level=logging.INFO,
@@ -75,8 +98,20 @@ logging.basicConfig(
 logger = logging.getLogger("colab-gpu-mcp")
 
 APP_URI = "ui://colab-gpu/app.html"
+COLAB_WEB_URL = "https://colab.research.google.com"
+SERVER_VERSION = "0.2.0"
 TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 MAX_OUTPUT_CHARS = 120_000  # Keep CallToolResult comfortably below 1 MiB trajectory cap.
+
+
+class AllocationFailedError(RuntimeError):
+    """Raised when all candidate accelerators fail allocation (carries structured attempt details)."""
+
+    def __init__(self, message: str, *, attempts: list[dict[str, Any]], can_web_adopt: bool = False) -> None:
+        super().__init__(message)
+        self.attempts = attempts
+        self.can_web_adopt = can_web_adopt
+
 
 HARDWARE_CATALOG: list[dict[str, Any]] = [
     {
@@ -85,6 +120,8 @@ HARDWARE_CATALOG: list[dict[str, Any]] = [
         "vram": "16 GB",
         "kind": "GPU",
         "est_cu_per_hr": "~1.1",
+        "est_cu_num": 1.1,
+        "default_idle_minutes": recommended_idle_timeout_minutes("T4"),
         "supports_high_mem": True,
         "tier": "Standard",
     },
@@ -94,6 +131,8 @@ HARDWARE_CATALOG: list[dict[str, Any]] = [
         "vram": "24 GB",
         "kind": "GPU",
         "est_cu_per_hr": "~1.7",
+        "est_cu_num": 1.7,
+        "default_idle_minutes": recommended_idle_timeout_minutes("L4"),
         "supports_high_mem": False,
         "tier": "Pro / Ultra",
     },
@@ -102,7 +141,9 @@ HARDWARE_CATALOG: list[dict[str, Any]] = [
         "label": "NVIDIA A100",
         "vram": "40 / 80 GB",
         "kind": "GPU",
-        "est_cu_per_hr": "~5.4 – 8.5",
+        "est_cu_per_hr": "~5.4 – 13.1",
+        "est_cu_num": 8.5,
+        "default_idle_minutes": recommended_idle_timeout_minutes("A100"),
         "supports_high_mem": True,
         "tier": "Pro / Ultra",
     },
@@ -112,6 +153,8 @@ HARDWARE_CATALOG: list[dict[str, Any]] = [
         "vram": "96 GB Blackwell",
         "kind": "GPU",
         "est_cu_per_hr": "~9.0 – 10.1",
+        "est_cu_num": 9.5,
+        "default_idle_minutes": recommended_idle_timeout_minutes("G4"),
         "supports_high_mem": True,
         "tier": "Pro+ / Ultra",
     },
@@ -121,6 +164,8 @@ HARDWARE_CATALOG: list[dict[str, Any]] = [
         "vram": "80 GB",
         "kind": "GPU",
         "est_cu_per_hr": "~18.0+",
+        "est_cu_num": 18.0,
+        "default_idle_minutes": recommended_idle_timeout_minutes("H100"),
         "supports_high_mem": True,
         "tier": "Pro+ / Ultra",
     },
@@ -130,6 +175,8 @@ HARDWARE_CATALOG: list[dict[str, Any]] = [
         "vram": "16 GB HBM",
         "kind": "TPU",
         "est_cu_per_hr": "~2.9",
+        "est_cu_num": 2.9,
+        "default_idle_minutes": recommended_idle_timeout_minutes("V5E1"),
         "supports_high_mem": False,
         "tier": "Pro / Ultra",
     },
@@ -139,6 +186,8 @@ HARDWARE_CATALOG: list[dict[str, Any]] = [
         "vram": "32 GB HBM",
         "kind": "TPU",
         "est_cu_per_hr": "~4.1",
+        "est_cu_num": 4.1,
+        "default_idle_minutes": recommended_idle_timeout_minutes("V6E1"),
         "supports_high_mem": False,
         "tier": "Pro+ / Ultra",
     },
@@ -148,6 +197,8 @@ HARDWARE_CATALOG: list[dict[str, Any]] = [
         "vram": "No GPU",
         "kind": "CPU",
         "est_cu_per_hr": "~0.1",
+        "est_cu_num": 0.1,
+        "default_idle_minutes": recommended_idle_timeout_minutes("CPU"),
         "supports_high_mem": True,
         "tier": "All",
     },
@@ -253,6 +304,8 @@ class AuthManager:
                 logger.warning("Failed to read stored OAuth token: %s", exc)
 
         # 2. Fall back to importing an existing google-colab-cli keyring token.
+        if os.environ.get("COLAB_GPU_DISABLE_KEYRING") == "1":
+            return None
         try:
             import keyring
 
@@ -600,13 +653,30 @@ class AuthManager:
 class ColabManager:
     """Thread-safe wrapper over google-colab-cli's official Colab backend."""
 
-    def __init__(self, data_dir: Path, auth: AuthManager) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        auth: AuthManager,
+        guardrails: Optional[GuardrailManager] = None,
+        tunnel_store: Optional[TunnelConfigStore] = None,
+    ) -> None:
         self.data_dir = data_dir
         self.auth = auth
+        self.guardrails = guardrails or GuardrailManager(data_dir=data_dir)
+        self.tunnel_store = tunnel_store or TunnelConfigStore(data_dir=data_dir)
         self.store = StateStore(str(self.data_dir / "sessions.json"))
         self.outputs_dir = self.data_dir / "outputs"
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._exec_locks: dict[str, threading.Lock] = {}
+
+    def _get_exec_lock(self, endpoint: str) -> threading.Lock:
+        with self._lock:
+            lock = self._exec_locks.get(endpoint)
+            if lock is None:
+                lock = threading.Lock()
+                self._exec_locks[endpoint] = lock
+            return lock
 
     def _get_client(self) -> ColabApiClient:
         creds = self.auth.get_valid_credentials()
@@ -621,15 +691,72 @@ class ColabManager:
         state.url = info.url
         state.token_expires_at = info.expires_at()
 
+    @staticmethod
+    def _is_recoverable_connection_error(exc: Exception) -> bool:
+        code = get_status_code(exc)
+        if code in (401, 403, 404, 408, 429, 502, 503, 504):
+            return True
+        if isinstance(
+            exc,
+            (
+                requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError,
+                ConnectionError,
+                TimeoutError,
+                BrokenPipeError,
+            ),
+        ):
+            return True
+        msg = str(exc).lower()
+        return any(
+            kw in msg
+            for kw in (
+                "connection was lost",
+                "connection is already closed",
+                "connection closed",
+                "websocket",
+                "read timed out",
+                "read timeout",
+                "broken pipe",
+                "connection reset",
+                "proxy token",
+                "remote disconnected",
+                "eof occurred",
+            )
+        )
+
+    def _refresh_session_proxy(self, s: SessionState, *, force_clear_kernel: bool = False) -> SessionState:
+        """Re-fetch assignments from Colab to refresh an expired/broken proxy token."""
+        client = self._get_client()
+        assignments = client.list_assignments()
+        match = next((a for a in assignments if a.endpoint == s.endpoint), None)
+        if match is None:
+            self.store.remove(s.name)
+            raise RuntimeError(
+                f"Runtime '{s.name}' is no longer assigned on Colab (expired or reclaimed). "
+                "Start a new runtime with colab_start_gpu."
+            )
+        self._apply_proxy(s, match.runtime_proxy_info)
+        if force_clear_kernel:
+            s.kernel_id = None
+            s.session_id = None
+        self.store.add(s)
+        return s
+
     def sync_and_snapshot(self) -> dict[str, Any]:
         """Return complete dashboard state (safe for both model and UI)."""
         auth_summary = self.auth.get_auth_summary()
+        tunnel_summary = self.tunnel_store.get_public_summary()
         if not auth_summary["authenticated"]:
             return {
                 "auth": auth_summary,
                 "usage": None,
                 "runtimes": [],
                 "hardware_catalog": HARDWARE_CATALOG,
+                "guardrails": self.guardrails.get_status_snapshot(),
+                "tunnel": tunnel_summary,
+                "colab_web_url": COLAB_WEB_URL,
+                "server_version": SERVER_VERSION,
             }
 
         client = self._get_client()
@@ -679,12 +806,25 @@ class ColabManager:
                 }
             )
 
+        bal = usage_dict["balance_cu"] if usage_dict else None
+        self.guardrails.sync_active_runtimes(runtimes_out, current_balance_cu=bal)
+        guard_snap = self.guardrails.get_status_snapshot(current_balance_cu=bal)
+        idle_left = guard_snap.get("idle_seconds_left_by_endpoint") or {}
+        idle_limits = guard_snap.get("idle_limit_minutes_by_endpoint") or {}
+        for rt in runtimes_out:
+            rt["idle_seconds_left"] = idle_left.get(rt["endpoint"])
+            rt["idle_limit_minutes"] = idle_limits.get(rt["endpoint"])
+
         return {
             "auth": auth_summary,
             "usage": usage_dict,
             "usage_error": usage_error,
             "runtimes": runtimes_out,
             "hardware_catalog": HARDWARE_CATALOG,
+            "guardrails": guard_snap,
+            "tunnel": tunnel_summary,
+            "colab_web_url": COLAB_WEB_URL,
+            "server_version": SERVER_VERSION,
         }
 
     def _adopt_or_get_session(self, session_name: Optional[str]) -> SessionState:
@@ -746,67 +886,99 @@ class ColabManager:
         session_name: Optional[str] = None,
         high_mem: bool = False,
         reuse_existing: bool = True,
+        fallback_accelerators: Optional[list[str]] = None,
     ) -> dict[str, Any]:
-        variant, acc, shape = resolve_hardware(accelerator, high_mem=high_mem)
+        raw_candidates: list[str] = [accelerator or "T4"]
+        if fallback_accelerators:
+            for item in fallback_accelerators:
+                if item and str(item).strip():
+                    raw_candidates.append(str(item).strip())
+
+        # Resolve & deduplicate candidate list while preserving priority order.
+        candidates: list[tuple[str, Variant, Accelerator, Optional[Shape]]] = []
+        seen_ids: set[str] = set()
+        for raw_acc in raw_candidates:
+            variant, acc, shape = resolve_hardware(raw_acc, high_mem=high_mem)
+            desired_hw = "CPU" if acc == Accelerator.NONE else acc.value
+            if desired_hw not in seen_ids:
+                seen_ids.add(desired_hw)
+                candidates.append((desired_hw, variant, acc, shape))
+
         client = self._get_client()
 
         # Check existing assignments first so we can reuse and save Compute Units!
         if reuse_existing:
             snapshot = self.sync_and_snapshot()
-            desired_hw = "CPU" if acc == Accelerator.NONE else acc.value
-            for rt in snapshot["runtimes"]:
-                if session_name and rt["name"] != session_name:
-                    continue
-                if rt["accelerator"] == desired_hw:
-                    return {
-                        "reused": True,
-                        "runtime": rt,
-                        "usage": snapshot.get("usage"),
-                        "note": f"Reused active {desired_hw} runtime '{rt['name']}' to save Compute Units.",
-                    }
+            bal = (snapshot.get("usage") or {}).get("balance_cu")
+            for desired_hw, _variant, _acc, _shape in candidates:
+                for rt in snapshot["runtimes"]:
+                    if session_name and rt["name"] != session_name:
+                        continue
+                    if rt["accelerator"] == desired_hw:
+                        self.guardrails.touch_runtime(rt["endpoint"], rt["name"], desired_hw, current_balance_cu=bal)
+                        return {
+                            "reused": True,
+                            "runtime": rt,
+                            "usage": snapshot.get("usage"),
+                            "guardrails": snapshot.get("guardrails"),
+                            "note": f"Reused active {desired_hw} runtime '{rt['name']}' to save Compute Units.",
+                        }
 
-        name = (session_name or f"{acc.value.lower()}-{uuid.uuid4().hex[:4]}").strip()
         # Keep total retry budget comfortably below typical 3-minute MCP tool timeouts.
         os.environ.setdefault("COLAB_CLI_ASSIGN_RETRIES", "1")
-        os.environ.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
-        os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "45")
-        try:
-            res = client.assign(
-                uuid.uuid4(),
-                variant=variant,
-                accelerator=acc,
-                shape=shape,
-            )
-        except TooManyAssignmentsError as exc:
-            raise RuntimeError(
-                f"Colab refused allocation for {acc.value} (HTTP 412: too many active sessions or temporary capacity limit). "
-                "Stop an unused runtime with colab_stop_gpu or try another accelerator."
-            ) from exc
-        except ColabRequestError as exc:
-            code = get_status_code(exc)
-            if code == 400 and acc != Accelerator.NONE:
-                raise RuntimeError(
-                    f"Colab rejected accelerator '{acc.value}' (HTTP 400). "
-                    "Your account may lack quota/entitlement or this GPU is currently unavailable. "
-                    "Try another accelerator such as L4, T4, A100, or G4."
-                ) from exc
-            if code in (502, 503, 504):
-                raise RuntimeError(
-                    f"Colab gateway returned HTTP {code} (Service Unavailable) while allocating '{acc.value}'. "
-                    "This is a known upstream Colab /tun/m/assign capacity or 30s gateway timeout issue "
-                    "(see googlecolab/google-colab-cli#292). Workarounds: "
-                    "(1) try 'T4' or another accelerator, or "
-                    "(2) connect a GPU runtime in https://colab.research.google.com and call colab_status — "
-                    "this plugin automatically adopts active web runtimes."
-                ) from exc
-            raise RuntimeError(f"Colab API error ({code}): {exc}") from exc
+        os.environ.setdefault("COLAB_CLI_RETRY_BACKOFF", "4")
+        os.environ.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "40")
 
-        if isinstance(res, PostAssignmentResponse):
-            proxy_info = res.runtime_proxy_info
-            endpoint = res.endpoint
-        else:
-            proxy_info = res.runtime_proxy_info
-            endpoint = res.endpoint
+        attempts: list[dict[str, Any]] = []
+        any_web_adoptable = False
+        chosen: Optional[tuple[str, Variant, Accelerator, Optional[Shape], Any]] = None
+
+        for desired_hw, variant, acc, shape in candidates:
+            try:
+                res = client.assign(
+                    uuid.uuid4(),
+                    variant=variant,
+                    accelerator=acc,
+                    shape=shape,
+                )
+                chosen = (desired_hw, variant, acc, shape, res)
+                break
+            except TooManyAssignmentsError as exc:
+                any_web_adoptable = True
+                attempts.append({"accelerator": desired_hw, "status": 412, "error": str(exc)})
+                logger.warning("Colab 412 for %s; trying next fallback if any.", desired_hw)
+            except ColabRequestError as exc:
+                code = get_status_code(exc)
+                if code in (502, 503, 504):
+                    any_web_adoptable = True
+                    attempts.append({"accelerator": desired_hw, "status": code, "error": f"HTTP {code} Service Unavailable"})
+                    logger.warning("Colab HTTP %s for %s; trying next fallback if any.", code, desired_hw)
+                elif code == 400 and acc != Accelerator.NONE:
+                    attempts.append({"accelerator": desired_hw, "status": 400, "error": "HTTP 400 unavailable/unentitled"})
+                    logger.warning("Colab HTTP 400 for %s; trying next fallback if any.", desired_hw)
+                else:
+                    raise RuntimeError(f"Colab API error ({code}) for {desired_hw}: {exc}") from exc
+
+        if chosen is None:
+            summary_parts = [f"{a['accelerator']} (HTTP {a['status']})" for a in attempts]
+            tried = ", ".join(summary_parts)
+            guidance = (
+                "Workarounds: (1) pass fallback_accelerators=['G4','A100','H100','L4','T4'], or "
+                f"(2) connect a GPU runtime in {COLAB_WEB_URL} and use Auto-Adopt / colab_status — "
+                "this plugin automatically adopts active web runtimes."
+                if any_web_adoptable
+                else "Check your account entitlement or try another accelerator."
+            )
+            raise AllocationFailedError(
+                f"Colab refused or timed out allocating [{tried}]. {guidance}",
+                attempts=attempts,
+                can_web_adopt=any_web_adoptable,
+            )
+
+        desired_hw, variant, acc, shape, res = chosen
+        name = (session_name or f"{acc.value.lower()}-{uuid.uuid4().hex[:4]}").strip()
+        proxy_info = res.runtime_proxy_info
+        endpoint = res.endpoint
 
         s = SessionState(
             name=name,
@@ -820,11 +992,16 @@ class ColabManager:
         )
         self.store.add(s)
 
-        note = None
+        notes: list[str] = []
+        if attempts:
+            failed_str = ", ".join(f"{a['accelerator']}({a['status']})" for a in attempts)
+            notes.append(f"Auto-fell back to {desired_hw} after {failed_str} failed.")
         if high_mem and acc in HIGH_MEM_ONLY_ACCELERATORS:
-            note = f"{acc.value} only has a single default high-memory shape; high_mem flag ignored."
+            notes.append(f"{acc.value} only has a single default high-memory shape; high_mem flag ignored.")
 
         snapshot = self.sync_and_snapshot()
+        bal = (snapshot.get("usage") or {}).get("balance_cu")
+        self.guardrails.touch_runtime(endpoint, name, desired_hw, current_balance_cu=bal)
         created_rt = next((r for r in snapshot["runtimes"] if r["endpoint"] == endpoint), None)
         return {
             "reused": False,
@@ -833,13 +1010,15 @@ class ColabManager:
                 "name": name,
                 "managed": True,
                 "endpoint": endpoint,
-                "accelerator": "CPU" if acc == Accelerator.NONE else acc.value,
+                "accelerator": desired_hw,
                 "variant": variant.value,
                 "shape": shape_display_label(s.machine_shape),
                 "status": "IDLE",
             },
             "usage": snapshot.get("usage"),
-            "note": note,
+            "guardrails": snapshot.get("guardrails"),
+            "fallback_attempts": attempts,
+            "note": " ".join(notes) if notes else None,
         }
 
     def stop_runtime(
@@ -847,12 +1026,21 @@ class ColabManager:
         session_name: Optional[str] = None,
         endpoint: Optional[str] = None,
         stop_all: bool = False,
+        cleanup_processes: bool = False,
+        reason: str = "manual_stop",
     ) -> dict[str, Any]:
         client = self._get_client()
         snapshot = self.sync_and_snapshot()
         runtimes = snapshot["runtimes"]
+        pre_balance = (snapshot.get("usage") or {}).get("balance_cu")
         if not runtimes:
-            return {"stopped": [], "message": "No active runtimes to stop.", "usage": snapshot.get("usage")}
+            return {
+                "stopped": [],
+                "bills": [],
+                "message": "No active runtimes to stop.",
+                "usage": snapshot.get("usage"),
+                "guardrails": snapshot.get("guardrails"),
+            }
 
         targets: list[dict[str, Any]] = []
         if stop_all:
@@ -873,7 +1061,22 @@ class ColabManager:
             raise LookupError("No matching active runtime found.")
 
         stopped: list[dict[str, Any]] = []
+        cleaned_processes: dict[str, list[str]] = {}
         for rt in targets:
+            if cleanup_processes:
+                try:
+                    cleanup_res = self.execute_code(
+                        build_cleanup_processes_script(),
+                        session_name=rt["name"],
+                        timeout=12.0,
+                        redact=True,
+                        _touch_activity=False,
+                    )
+                    parsed = parse_marked_json(cleanup_res.get("stdout", ""))
+                    cleaned_processes[rt["name"]] = parsed.get("cleaned", [])
+                except Exception as exc:
+                    logger.debug("Best-effort process cleanup skipped for %s: %s", rt["name"], exc)
+
             s = self.store.get(rt["name"])
             if s:
                 try:
@@ -886,10 +1089,25 @@ class ColabManager:
             stopped.append(rt)
 
         after = self.sync_and_snapshot()
+        end_balance = (after.get("usage") or {}).get("balance_cu")
+        bills: list[dict[str, Any]] = []
+        for rt in stopped:
+            bill = self.guardrails.record_stop_bill(
+                rt,
+                end_balance_cu=end_balance,
+                reason=reason,
+                fallback_start_balance_cu=pre_balance,
+            )
+            bills.append(bill)
+
+        guard_after = self.guardrails.get_status_snapshot(current_balance_cu=end_balance)
         return {
             "stopped": stopped,
+            "bills": bills,
+            "cleaned_processes": cleaned_processes,
             "remaining_runtimes": after["runtimes"],
             "usage": after.get("usage"),
+            "guardrails": guard_after,
         }
 
     def restart_kernel(self, session_name: Optional[str] = None) -> dict[str, Any]:
@@ -903,19 +1121,39 @@ class ColabManager:
             s.session_id = sid
             self.store.add(s)
 
-        runtime = ColabRuntime(
-            s.url,
-            s.token,
-            kernel_id=s.kernel_id,
-            session_id=s.session_id,
-            on_kernel_started=on_kid,
-            on_session_started=on_sid,
-        )
-        try:
-            runtime.restart(timeout=60.0)
-        finally:
-            runtime.stop()
-        return {"session_name": s.name, "restarted": True}
+        reconnected = False
+        for attempt in (1, 2):
+            runtime = ColabRuntime(
+                s.url,
+                s.token,
+                kernel_id=s.kernel_id,
+                session_id=s.session_id,
+                on_kernel_started=on_kid,
+                on_session_started=on_sid,
+            )
+            try:
+                runtime.restart(timeout=60.0)
+                break
+            except Exception as exc:
+                if attempt == 1 and self._is_recoverable_connection_error(exc):
+                    logger.warning("Restart kernel hit recoverable error (%s); refreshing proxy and retrying.", exc)
+                    s = self._refresh_session_proxy(s, force_clear_kernel=(get_status_code(exc) == 404))
+                    reconnected = True
+                    continue
+                raise
+            finally:
+                with contextlib.suppress(Exception):
+                    runtime.stop()
+
+        hw = "CPU" if s.accelerator == "NONE" else s.accelerator
+        self.guardrails.touch_runtime(s.endpoint, s.name, hw)
+        return {
+            "session_name": s.name,
+            "accelerator": hw,
+            "restarted": True,
+            "reconnected": reconnected,
+            "note": "Kernel restarted and GPU VRAM released; /content files and runtime assignment preserved.",
+        }
 
     def execute_code(
         self,
@@ -923,6 +1161,8 @@ class ColabManager:
         session_name: Optional[str] = None,
         timeout: float = 120.0,
         env: Optional[dict[str, str]] = None,
+        redact: bool = True,
+        _touch_activity: bool = True,
     ) -> dict[str, Any]:
         if not code or not code.strip():
             raise ValueError("code cannot be empty.")
@@ -937,53 +1177,71 @@ class ColabManager:
             s.session_id = sid
             self.store.add(s)
 
-        runtime = ColabRuntime(
-            s.url,
-            s.token,
-            kernel_id=s.kernel_id,
-            session_id=s.session_id,
-            on_kernel_started=on_kid,
-            on_session_started=on_sid,
-        )
-
-        # Ensure standard Colab working directory exists.
-        try:
-            runtime.execute_code(
-                "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                timeout=30.0,
-            )
-        except Exception as exc:
-            runtime.stop()
-            if is_terminal_error(exc):
-                self.store.remove(s.name)
-                raise RuntimeError(
-                    f"Runtime '{s.name}' is no longer reachable (expired or reclaimed). "
-                    "Start a new runtime with colab_start_gpu."
-                ) from exc
-            raise
-
         prelude = ""
         if env:
             lines = ["import os"] + [f"os.environ[{k!r}] = {str(v)!r}" for k, v in env.items()]
             prelude = "\n".join(lines) + "\n"
 
         started = time.monotonic()
-        s.running = "mcp_execute"
-        s.last_execution = (
-            "mcp_execute",
-            None,
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        )
-        self.store.add(s)
+        raw_outputs: list[dict[str, Any]] = []
+        reconnected = False
+        exec_lock = self._get_exec_lock(s.endpoint)
 
-        try:
-            raw_outputs = runtime.execute_code(prelude + code, timeout=timeout)
-        finally:
-            s.running = None
-            self.store.add(s)
-            runtime.stop()
+        with exec_lock:
+            for attempt in (1, 2):
+                runtime = ColabRuntime(
+                    s.url,
+                    s.token,
+                    kernel_id=s.kernel_id,
+                    session_id=s.session_id,
+                    on_kernel_started=on_kid,
+                    on_session_started=on_sid,
+                )
+                in_prelude = True
+                try:
+                    runtime.execute_code(
+                        "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                        timeout=15.0,
+                    )
+                    in_prelude = False
+                    s.running = "mcp_execute"
+                    s.last_execution = (
+                        "mcp_execute",
+                        None,
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    )
+                    self.store.add(s)
+                    raw_outputs = runtime.execute_code(prelude + code, timeout=timeout)
+                    break
+                except Exception as exc:
+                    prelude_stall = in_prelude and "timeout waiting for output" in str(exc).lower()
+                    if attempt == 1 and (self._is_recoverable_connection_error(exc) or prelude_stall):
+                        logger.warning(
+                            "colab_execute hit recoverable connection/proxy error (%s); refreshing token & retrying once.",
+                            exc,
+                        )
+                        force_clear = get_status_code(exc) == 404 or "not found" in str(exc).lower()
+                        s = self._refresh_session_proxy(s, force_clear_kernel=force_clear)
+                        reconnected = True
+                        continue
+                    if is_terminal_error(exc):
+                        self.store.remove(s.name)
+                        raise RuntimeError(
+                            f"Runtime '{s.name}' is no longer reachable (expired or reclaimed). "
+                            "Start a new runtime with colab_start_gpu."
+                        ) from exc
+                    raise
+                finally:
+                    s.running = None
+                    with contextlib.suppress(Exception):
+                        self.store.add(s)
+                    with contextlib.suppress(Exception):
+                        runtime.stop()
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
+        hw = "CPU" if s.accelerator == "NONE" else s.accelerator
+        if _touch_activity:
+            self.guardrails.touch_runtime(s.endpoint, s.name, hw)
 
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
@@ -1034,19 +1292,28 @@ class ColabManager:
                         except Exception as exc:
                             logger.warning("Failed saving display image: %s", exc)
             elif otype == "error":
+                evalue = str(out.get("evalue", ""))
+                tb = [str(line) for line in (out.get("traceback") or [])]
+                if redact:
+                    evalue = redact_secrets(evalue)
+                    tb = [redact_secrets(line) for line in tb]
                 errors.append(
                     {
                         "ename": out.get("ename", "Error"),
-                        "evalue": out.get("evalue", ""),
-                        "traceback": out.get("traceback", []),
+                        "evalue": evalue,
+                        "traceback": tb,
                     }
                 )
 
         stdout = "".join(stdout_parts)
         stderr = "".join(stderr_parts)
         result_text = "\n".join(result_parts)
-        truncated = False
+        if redact:
+            stdout = redact_secrets(stdout)
+            stderr = redact_secrets(stderr)
+            result_text = redact_secrets(result_text)
 
+        truncated = False
         if len(stdout) > MAX_OUTPUT_CHARS:
             stdout = stdout[:MAX_OUTPUT_CHARS] + "\n... [stdout truncated]"
             truncated = True
@@ -1056,9 +1323,11 @@ class ColabManager:
 
         return {
             "session_name": s.name,
-            "accelerator": "CPU" if s.accelerator == "NONE" else s.accelerator,
+            "accelerator": hw,
             "elapsed_ms": elapsed_ms,
             "ok": len(errors) == 0,
+            "reconnected": reconnected,
+            "redacted": redact,
             "stdout": stdout,
             "stderr": stderr,
             "result": result_text,
@@ -1075,61 +1344,361 @@ class ColabManager:
         session_name: Optional[str] = None,
     ) -> dict[str, Any]:
         s = self._adopt_or_get_session(session_name)
-        contents = ContentsClient(s)
         act = action.strip().lower()
+        if act not in ("list", "upload", "download", "delete"):
+            raise ValueError("action must be one of: list, upload, download, delete")
 
-        if act == "list":
-            data = contents.list_dir(remote_path)
-            entries = []
-            if data.get("type") == "directory":
-                for item in data.get("content", []):
-                    entries.append(
-                        {
-                            "name": item.get("name"),
-                            "path": item.get("path"),
-                            "type": item.get("type"),
-                            "size": item.get("size"),
-                            "last_modified": item.get("last_modified"),
-                        }
-                    )
-            else:
-                entries.append(
-                    {
-                        "name": data.get("name"),
-                        "path": data.get("path"),
-                        "type": data.get("type"),
-                        "size": data.get("size"),
+        reconnected = False
+        for attempt in (1, 2):
+            contents = ContentsClient(s)
+            try:
+                if act == "list":
+                    data = contents.list_dir(remote_path)
+                    entries = []
+                    if data.get("type") == "directory":
+                        for item in data.get("content", []):
+                            entries.append(
+                                {
+                                    "name": item.get("name"),
+                                    "path": item.get("path"),
+                                    "type": item.get("type"),
+                                    "size": item.get("size"),
+                                    "last_modified": item.get("last_modified"),
+                                }
+                            )
+                    else:
+                        entries.append(
+                            {
+                                "name": data.get("name"),
+                                "path": data.get("path"),
+                                "type": data.get("type"),
+                                "size": data.get("size"),
+                            }
+                        )
+                    res: dict[str, Any] = {
+                        "session_name": s.name,
+                        "action": "list",
+                        "remote_path": remote_path or "/",
+                        "entries": entries,
+                        "reconnected": reconnected,
                     }
-                )
-            return {"session_name": s.name, "action": "list", "remote_path": remote_path or "/", "entries": entries}
+                elif act == "upload":
+                    if not local_path:
+                        raise ValueError("local_path is required for upload.")
+                    lp = os.path.expanduser(local_path)
+                    if not os.path.isfile(lp):
+                        raise FileNotFoundError(f"Local file not found: {lp}")
+                    rpath = remote_path or os.path.basename(lp)
+                    contents.upload(lp, rpath)
+                    res = {
+                        "session_name": s.name,
+                        "action": "upload",
+                        "local_path": lp,
+                        "remote_path": rpath,
+                        "reconnected": reconnected,
+                    }
+                elif act == "download":
+                    if not remote_path:
+                        raise ValueError("remote_path is required for download.")
+                    if not local_path:
+                        raise ValueError("local_path is required for download.")
+                    lp = os.path.expanduser(local_path)
+                    os.makedirs(os.path.dirname(os.path.abspath(lp)), exist_ok=True)
+                    contents.download(remote_path, lp)
+                    res = {
+                        "session_name": s.name,
+                        "action": "download",
+                        "remote_path": remote_path,
+                        "local_path": lp,
+                        "reconnected": reconnected,
+                    }
+                else:
+                    if not remote_path:
+                        raise ValueError("remote_path is required for delete.")
+                    contents.rm(remote_path)
+                    res = {
+                        "session_name": s.name,
+                        "action": "delete",
+                        "remote_path": remote_path,
+                        "reconnected": reconnected,
+                    }
+                hw = "CPU" if s.accelerator == "NONE" else s.accelerator
+                self.guardrails.touch_runtime(s.endpoint, s.name, hw)
+                return res
+            except (ValueError, FileNotFoundError):
+                raise
+            except Exception as exc:
+                if attempt == 1 and self._is_recoverable_connection_error(exc):
+                    logger.warning("colab_files hit recoverable error (%s); refreshing proxy and retrying.", exc)
+                    s = self._refresh_session_proxy(s, force_clear_kernel=False)
+                    reconnected = True
+                    continue
+                raise
+        raise RuntimeError("Unexpected file operation retry exhaustion.")
 
-        if act == "upload":
-            if not local_path:
-                raise ValueError("local_path is required for upload.")
-            lp = os.path.expanduser(local_path)
-            if not os.path.isfile(lp):
-                raise FileNotFoundError(f"Local file not found: {lp}")
-            rpath = remote_path or os.path.basename(lp)
-            contents.upload(lp, rpath)
-            return {"session_name": s.name, "action": "upload", "local_path": lp, "remote_path": rpath}
+    # ------------------------------------------------------------------
+    # Detached Background Long-Running Jobs
+    # ------------------------------------------------------------------
 
-        if act == "download":
-            if not remote_path:
-                raise ValueError("remote_path is required for download.")
-            if not local_path:
-                raise ValueError("local_path is required for download.")
-            lp = os.path.expanduser(local_path)
-            os.makedirs(os.path.dirname(os.path.abspath(lp)), exist_ok=True)
-            contents.download(remote_path, lp)
-            return {"session_name": s.name, "action": "download", "remote_path": remote_path, "local_path": lp}
+    def bg_start(
+        self,
+        command: str,
+        name: Optional[str] = None,
+        session_name: Optional[str] = None,
+        workdir: str = "/content",
+    ) -> dict[str, Any]:
+        if not command or not command.strip():
+            raise ValueError("command cannot be empty.")
+        safe_slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in (name or "job")).strip("-")[:20] or "job"
+        job_id = f"{safe_slug}-{uuid.uuid4().hex[:6]}"
+        script = build_bg_start_script(
+            job_id=job_id,
+            name=name or job_id,
+            command=command,
+            workdir=workdir or "/content",
+        )
+        exec_res = self.execute_code(script, session_name=session_name, timeout=30.0, redact=False)
+        if not exec_res["ok"]:
+            raise RuntimeError(f"Failed starting background job: {exec_res.get('errors')}")
+        meta = parse_marked_json(exec_res["stdout"])
+        meta["command_preview"] = redact_secrets(meta.get("command_preview", ""))
+        return {
+            "session_name": exec_res["session_name"],
+            "accelerator": exec_res["accelerator"],
+            "job": meta,
+        }
 
-        if act == "delete":
-            if not remote_path:
-                raise ValueError("remote_path is required for delete.")
-            contents.rm(remote_path)
-            return {"session_name": s.name, "action": "delete", "remote_path": remote_path}
+    def bg_status(
+        self,
+        job_id: Optional[str] = None,
+        tail: int = 40,
+        session_name: Optional[str] = None,
+        redact: bool = True,
+    ) -> dict[str, Any]:
+        script = build_bg_status_script(job_id=job_id, tail=tail)
+        exec_res = self.execute_code(script, session_name=session_name, timeout=30.0, redact=False)
+        if not exec_res["ok"]:
+            raise RuntimeError(f"Failed inspecting background jobs: {exec_res.get('errors')}")
+        parsed = parse_marked_json(exec_res["stdout"])
+        if redact:
+            if parsed.get("job") and isinstance(parsed["job"].get("log_tail"), str):
+                parsed["job"]["log_tail"] = redact_secrets(parsed["job"]["log_tail"])
+            for j in parsed.get("jobs") or []:
+                if isinstance(j.get("command_preview"), str):
+                    j["command_preview"] = redact_secrets(j["command_preview"])
+        return {
+            "session_name": exec_res["session_name"],
+            "accelerator": exec_res["accelerator"],
+            **parsed,
+        }
 
-        raise ValueError("action must be one of: list, upload, download, delete")
+    def bg_stop(self, job_id: str, session_name: Optional[str] = None) -> dict[str, Any]:
+        if not job_id or not job_id.strip():
+            raise ValueError("job_id cannot be empty.")
+        script = build_bg_stop_script(job_id=job_id.strip())
+        exec_res = self.execute_code(script, session_name=session_name, timeout=30.0, redact=True)
+        if not exec_res["ok"]:
+            raise RuntimeError(f"Failed stopping background job '{job_id}': {exec_res.get('errors')}")
+        parsed = parse_marked_json(exec_res["stdout"])
+        return {
+            "session_name": exec_res["session_name"],
+            "accelerator": exec_res["accelerator"],
+            **parsed,
+        }
+
+    # ------------------------------------------------------------------
+    # Live GPU Telemetry & Remote Serving Activity Probe
+    # ------------------------------------------------------------------
+
+    def get_telemetry(self, session_name: Optional[str] = None, *, touch_activity: bool = False) -> dict[str, Any]:
+        script = build_telemetry_script()
+        exec_res = self.execute_code(
+            script,
+            session_name=session_name,
+            timeout=20.0,
+            redact=True,
+            _touch_activity=touch_activity,
+        )
+        if not exec_res["ok"]:
+            raise RuntimeError(f"Telemetry probe failed: {exec_res.get('errors')}")
+        parsed = parse_marked_json(exec_res["stdout"])
+        return {
+            "session_name": exec_res["session_name"],
+            "accelerator": exec_res["accelerator"],
+            "tunnel": self.tunnel_store.get_public_summary(),
+            **parsed,
+        }
+
+    def probe_remote_serving_activity(self, session_name: str) -> Optional[float]:
+        """Return latest remote proxy request timestamp (epoch seconds) if serving is active."""
+        try:
+            tele = self.get_telemetry(session_name=session_name, touch_activity=False)
+            stats = tele.get("proxy_stats") or {}
+            if stats.get("requests", 0) > 0 and stats.get("last_request_ts"):
+                return float(stats["last_request_ts"])
+        except Exception as exc:
+            logger.debug("Serving activity probe failed for %s: %s", session_name, exc)
+        return None
+
+    # ------------------------------------------------------------------
+    # One-Click vLLM + Claude Code / OpenAI Serving Gateway
+    # ------------------------------------------------------------------
+
+    def serve_llm(
+        self,
+        model_id: str,
+        *,
+        served_model_name: str = "claude-opus-4-6",
+        max_model_len: Optional[int] = None,
+        dtype: str = "auto",
+        gpu_memory_utilization: Optional[float] = None,
+        extra_vllm_args: Optional[str] = None,
+        use_saved_tunnel: bool = True,
+        api_key: Optional[str] = None,
+        session_name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        if not model_id or not model_id.strip():
+            raise ValueError("model_id cannot be empty (e.g. '/content/GLM-4.7-Flash' or 'Qwen/Qwen3-30B-A3B').")
+        model_id_clean = model_id.strip()
+        canonical_name = (served_model_name or "claude-opus-4-6").strip()
+        real_model_name = Path(model_id_clean.rstrip("/")).name or "local-llm"
+
+        s = self._adopt_or_get_session(session_name)
+        hw = "CPU" if s.accelerator == "NONE" else s.accelerator
+
+        # Probe VRAM to pick safe defaults automatically.
+        vram_gb: Optional[float] = None
+        try:
+            tele = self.get_telemetry(session_name=s.name, touch_activity=True)
+            if tele.get("gpu") and tele["gpu"].get("vram_total_gb"):
+                vram_gb = float(tele["gpu"]["vram_total_gb"])
+        except Exception:
+            pass
+
+        defaults = recommend_vllm_defaults(hw, vram_gb=vram_gb)
+        eff_dtype = defaults["dtype"] if (not dtype or dtype == "auto") else dtype.strip()
+        eff_max_len = int(max_model_len) if (max_model_len and int(max_model_len) > 0) else int(defaults["max_model_len"])
+        eff_gpu_util = (
+            float(gpu_memory_utilization)
+            if (gpu_memory_utilization is not None and 0.1 <= float(gpu_memory_utilization) <= 0.99)
+            else float(defaults["gpu_memory_utilization"])
+        )
+        tool_parser, reasoning_parser = infer_parsers(model_id_clean)
+
+        proxy_source = build_claude_proxy_source(
+            served_model_name=canonical_name,
+            real_model_name=real_model_name,
+            max_model_len=eff_max_len,
+        )
+
+        # Write API key (reusing existing /content/vllm_api_key.txt if present) + /content/claude_proxy.py,
+        # and stop any older serving processes cleanly.
+        setup_script = f'''
+import json, os, secrets, subprocess
+
+key_path = "/content/vllm_api_key.txt"
+provided_key = {api_key!r}
+if provided_key and provided_key.strip():
+    eff_key = provided_key.strip()
+elif os.path.exists(key_path) and open(key_path, "r", encoding="utf-8").read().strip():
+    eff_key = open(key_path, "r", encoding="utf-8").read().strip()
+else:
+    eff_key = "sk-colab-" + secrets.token_hex(16)
+
+with open(key_path, "w", encoding="utf-8") as f:
+    f.write(eff_key + "\\n")
+os.chmod(key_path, 0o600)
+
+proxy_src = {proxy_source!r}
+with open("/content/claude_proxy.py", "w", encoding="utf-8") as f:
+    f.write(proxy_src)
+
+for pat in ("vllm serve", "claude_proxy:app", "cloudflared tunnel"):
+    subprocess.call(["pkill", "-TERM", "-f", pat], stderr=subprocess.DEVNULL)
+
+print("__COLAB_MCP_JSON_BEGIN__" + json.dumps({{"api_key": eff_key}}) + "__COLAB_MCP_JSON_END__")
+'''
+        setup_res = self.execute_code(setup_script, session_name=s.name, timeout=30.0, redact=False)
+        if not setup_res["ok"]:
+            raise RuntimeError(f"Failed preparing LLM gateway files: {setup_res.get('errors')}")
+        eff_key = parse_marked_json(setup_res["stdout"])["api_key"]
+
+        vllm_cmd = build_vllm_launch_command(
+            model_id=model_id_clean,
+            real_model_name=real_model_name,
+            dtype=eff_dtype,
+            max_model_len=eff_max_len,
+            gpu_memory_utilization=eff_gpu_util,
+            tool_call_parser=tool_parser,
+            reasoning_parser=reasoning_parser,
+            extra_vllm_args=extra_vllm_args,
+        )
+        vllm_job = self.bg_start(command=vllm_cmd, name="vllm-server", session_name=s.name)["job"]
+
+        proxy_cmd = (
+            "set -e; "
+            "for i in $(seq 1 60); do [ -x /content/vllm-venv/bin/uvicorn ] && break; sleep 2; done; "
+            "exec /content/vllm-venv/bin/python /content/vllm-venv/bin/uvicorn "
+            "claude_proxy:app --app-dir /content --host 127.0.0.1 --port 8001"
+        )
+        proxy_job = self.bg_start(command=proxy_cmd, name="claude-proxy", session_name=s.name)["job"]
+
+        tunnel_job: Optional[dict[str, Any]] = None
+        endpoint_url = "http://127.0.0.1:8001"
+        tunnel_mode = "local_only"
+        saved_tunnel = self.tunnel_store.load_raw() if use_saved_tunnel else None
+        if saved_tunnel:
+            # Write Named Tunnel Token privately (mode 0600); NEVER print or embed in CLI args.
+            tok_script = f'''
+import os
+p = "/tmp/.cf_tunnel_token"
+with open(p, "w", encoding="utf-8") as f:
+    f.write({saved_tunnel["tunnel_token"]!r})
+os.chmod(p, 0o600)
+print("TUNNEL_TOKEN_STAGED")
+'''
+            self.execute_code(tok_script, session_name=s.name, timeout=20.0, redact=True)
+            cf_cmd = (
+                "set -e; "
+                "if ! command -v cloudflared >/dev/null 2>&1; then "
+                "  curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 "
+                "    -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared; "
+                "fi; "
+                'export TUNNEL_TOKEN="$(cat /tmp/.cf_tunnel_token)"; '
+                "exec /usr/local/bin/cloudflared tunnel --no-autoupdate --protocol http2 run"
+            )
+            tunnel_job = self.bg_start(command=cf_cmd, name="cf-tunnel", session_name=s.name)["job"]
+            endpoint_url = f"https://{saved_tunnel['hostname']}"
+            tunnel_mode = "saved_named_tunnel"
+
+        snippets = build_client_snippets(
+            base_url=endpoint_url,
+            served_model_name=canonical_name,
+            api_key=eff_key,
+        )
+
+        return {
+            "session_name": s.name,
+            "accelerator": hw,
+            "model_id": model_id_clean,
+            "real_model_name": real_model_name,
+            "served_model_name": canonical_name,
+            "dtype": eff_dtype,
+            "max_model_len": eff_max_len,
+            "gpu_memory_utilization": eff_gpu_util,
+            "tool_call_parser": tool_parser,
+            "reasoning_parser": reasoning_parser,
+            "endpoint_url": endpoint_url,
+            "tunnel_mode": tunnel_mode,
+            "api_key": eff_key,
+            "api_key_path": "/content/vllm_api_key.txt",
+            "jobs": {
+                "vllm": vllm_job,
+                "proxy": proxy_job,
+                "tunnel": tunnel_job,
+            },
+            "snippets": snippets,
+        }
 
 
 def _tool_result(text: str, structured: dict[str, Any], is_error: bool = False) -> types.CallToolResult:
@@ -1138,6 +1707,29 @@ def _tool_result(text: str, structured: dict[str, Any], is_error: bool = False) 
         structured_content=structured,
         is_error=is_error,
     )
+
+
+def _format_guardrails_line(guard: Optional[dict[str, Any]]) -> str:
+    if not guard:
+        return "Guardrails: off"
+    cfg = guard.get("config") or {}
+    parts: list[str] = []
+    if cfg.get("min_balance_cu") is not None:
+        margin = guard.get("remaining_until_floor_cu")
+        margin_s = f" (margin {margin:.2f} CU)" if margin is not None else ""
+        parts.append(f"floor <= {cfg['min_balance_cu']:.2f} CU{margin_s}")
+    if cfg.get("max_spend_cu") is not None:
+        spent = guard.get("spent_since_baseline_cu")
+        spent_s = f" ({spent:.2f} spent)" if spent is not None else ""
+        parts.append(f"budget <= {cfg['max_spend_cu']:.2f} CU{spent_s}")
+    if cfg.get("idle_timeout_minutes"):
+        parts.append(f"idle={cfg['idle_timeout_minutes']}m")
+    elif cfg.get("auto_idle_by_tier"):
+        parts.append("idle=auto-by-tier (60m/30m)")
+    else:
+        parts.append("idle=off")
+    wd = "running" if guard.get("watchdog_running") else "stopped"
+    return f"Guardrails: {' | '.join(parts)} | watchdog={wd}"
 
 
 def _format_snapshot_text(snapshot: dict[str, Any]) -> str:
@@ -1163,22 +1755,50 @@ def _format_snapshot_text(snapshot: dict[str, Any]) -> str:
     elif snapshot.get("usage_error"):
         lines.append(f"Compute Units: unavailable ({snapshot['usage_error']})")
 
+    lines.append(_format_guardrails_line(snapshot.get("guardrails")))
+    tunnel = snapshot.get("tunnel") or {}
+    if tunnel.get("configured"):
+        lines.append(f"Saved Cloudflare Tunnel: https://{tunnel['hostname']}")
+
     runtimes = snapshot.get("runtimes") or []
     if not runtimes:
         lines.append("Active runtimes: none")
     else:
         lines.append(f"Active runtimes ({len(runtimes)}):")
         for rt in runtimes:
+            idle_note = ""
+            if rt.get("idle_seconds_left") is not None:
+                idle_note = f" | idle_left={max(0, int(rt['idle_seconds_left'] // 60))}m"
             lines.append(
                 f"  - [{rt['name']}] {rt['accelerator']} ({rt['shape']}, {rt['variant']}) | "
-                f"status={rt['status']} | endpoint={rt['endpoint']}"
+                f"status={rt['status']}{idle_note} | endpoint={rt['endpoint']}"
             )
     return "\n".join(lines)
 
 
-def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional[str] = None) -> MCPServer:
+def build_server(
+    data_dir: Path,
+    ui_html_path: Path,
+    oauth_config_path: Optional[str] = None,
+    *,
+    start_watchdog: bool = True,
+) -> MCPServer:
     auth = AuthManager(data_dir=data_dir, oauth_config_path=oauth_config_path)
-    colab = ColabManager(data_dir=data_dir, auth=auth)
+    guardrails = GuardrailManager(data_dir=data_dir)
+    tunnel_store = TunnelConfigStore(data_dir=data_dir)
+    colab = ColabManager(
+        data_dir=data_dir,
+        auth=auth,
+        guardrails=guardrails,
+        tunnel_store=tunnel_store,
+    )
+
+    if start_watchdog:
+        guardrails.start_watchdog(
+            snapshot_fn=colab.sync_and_snapshot,
+            stop_fn=colab.stop_runtime,
+            activity_probe_fn=colab.probe_remote_serving_activity,
+        )
 
     mcp = MCPServer("colab-gpu")
 
@@ -1197,7 +1817,7 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
     @mcp.resource(
         APP_URI,
         name="Colab GPU Dashboard",
-        description="Interactive Google Colab GPU login, compute unit monitor, and runtime console.",
+        description="Interactive Google Colab GPU login, compute unit monitor, guardrails, background jobs, and LLM gateway console.",
         mime_type="text/html;profile=mcp-app",
         meta={"ui": {"prefersBorder": False}},
     )
@@ -1220,8 +1840,8 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
         name="open_colab_gpu",
         title="Colab GPU",
         description=(
-            "Open the interactive Google Colab GPU dashboard (browser OAuth login, "
-            "Compute Units balance, active GPUs, quick start/stop, and Python console). "
+            "Open the interactive Google Colab GPU dashboard (browser OAuth login, Compute Units balance, "
+            "guardrails & billing history, live GPU telemetry, detached background jobs, LLM gateway, and Python console). "
             "Call this whenever the user wants to log in, inspect GPUs, or manage Colab runtimes."
         ),
         meta=PANE_UI,
@@ -1265,7 +1885,7 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
         title="Colab GPU Status",
         description=(
             "Check Google Colab login status, remaining Compute Units (CCU), hourly burn rate, "
-            "and all active CPU/GPU/TPU runtimes."
+            "active safety guardrails, saved Cloudflare Tunnel status, and all active CPU/GPU/TPU runtimes."
         ),
     )
     async def colab_status() -> types.CallToolResult:
@@ -1282,6 +1902,7 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
             "Start or reuse a Google Colab cloud runtime. Supported accelerators: "
             "T4 (16GB), L4 (24GB), A100 (40/80GB), G4 (RTX PRO 6000 96GB Blackwell), "
             "H100 (80GB), V5E1 (TPU v5e), V6E1 (TPU v6e), CPU. "
+            "Supports fallback_accelerators (e.g. ['A100', 'H100', 'L4']) to automatically step down on 503 capacity errors. "
             "Reuses an existing matching runtime by default to save Compute Units."
         ),
     )
@@ -1290,6 +1911,7 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
         session_name: Optional[str] = None,
         high_mem: bool = False,
         reuse_existing: bool = True,
+        fallback_accelerators: Optional[list[str]] = None,
     ) -> types.CallToolResult:
         try:
             res = await asyncio.to_thread(
@@ -1298,6 +1920,7 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
                 session_name=session_name,
                 high_mem=high_mem,
                 reuse_existing=reuse_existing,
+                fallback_accelerators=fallback_accelerators,
             )
             rt = res["runtime"]
             action_word = "Reused" if res["reused"] else "Started"
@@ -1311,6 +1934,17 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
                 u = res["usage"]
                 lines.append(f"Balance: {u['balance_cu']:.2f} CU | Rate: {u['rate_cu_per_hr']:.2f} CU/hr")
             return _tool_result("\n".join(lines), res)
+        except AllocationFailedError as exc:
+            return _tool_result(
+                f"Failed to start Colab runtime: {exc}",
+                {
+                    "error": str(exc),
+                    "attempts": exc.attempts,
+                    "can_web_adopt": exc.can_web_adopt,
+                    "colab_web_url": COLAB_WEB_URL,
+                },
+                is_error=True,
+            )
         except Exception as exc:
             return _tool_result(f"Failed to start Colab runtime: {exc}", {"error": str(exc)}, is_error=True)
 
@@ -1318,14 +1952,16 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
         name="colab_stop_gpu",
         title="Stop Colab GPU Runtime",
         description=(
-            "Stop and release one or all active Google Colab runtimes immediately so they stop "
-            "consuming Compute Units. Always call this when finished with GPU tasks."
+            "Stop and fully release one or all active Google Colab runtimes immediately so they stop "
+            "consuming Compute Units. Optionally cleans up remote background services (vLLM/proxy/tunnel) "
+            "first and records a session billing summary (duration, start/end balance, CU spent)."
         ),
     )
     async def colab_stop_gpu(
         session_name: Optional[str] = None,
         endpoint: Optional[str] = None,
         stop_all: bool = False,
+        cleanup_processes: bool = False,
     ) -> types.CallToolResult:
         try:
             res = await asyncio.to_thread(
@@ -1333,12 +1969,18 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
                 session_name=session_name,
                 endpoint=endpoint,
                 stop_all=stop_all,
+                cleanup_processes=cleanup_processes,
+                reason="manual_stop",
             )
             stopped = res.get("stopped") or []
             if not stopped:
                 return _tool_result("No active runtimes to stop.", res)
             names = ", ".join(f"{r['name']} ({r['accelerator']})" for r in stopped)
             lines = [f"Stopped and released: {names}"]
+            for bill in res.get("bills") or []:
+                dur = f"{bill['duration_minutes']}m" if bill.get("duration_minutes") is not None else "n/a"
+                spent = f"{bill['spent_cu']:.2f} CU" if bill.get("spent_cu") is not None else "n/a"
+                lines.append(f"  Bill [{bill['name']}]: duration={dur}, spent={spent}, reason={bill['reason']}")
             if res.get("usage"):
                 u = res["usage"]
                 lines.append(f"Balance: {u['balance_cu']:.2f} CU | Rate: {u['rate_cu_per_hr']:.2f} CU/hr")
@@ -1347,12 +1989,33 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
             return _tool_result(f"Failed to stop Colab runtime: {exc}", {"error": str(exc)}, is_error=True)
 
     @mcp.tool(
+        name="colab_restart_kernel",
+        title="Restart Colab Kernel (Clear VRAM)",
+        description=(
+            "Lightweight VRAM release: restarts the Jupyter Python kernel on an active Colab runtime to free "
+            "pinned PyTorch/CUDA memory WITHOUT releasing the GPU assignment or deleting files in /content. "
+            "Use colab_stop_gpu instead when you want to stop billing."
+        ),
+    )
+    async def colab_restart_kernel(session_name: Optional[str] = None) -> types.CallToolResult:
+        try:
+            res = await asyncio.to_thread(colab.restart_kernel, session_name)
+            text = (
+                f"Restarted kernel on [{res['session_name']}] ({res['accelerator']}). "
+                "GPU VRAM cleared; /content files and runtime assignment preserved."
+            )
+            return _tool_result(text, res)
+        except Exception as exc:
+            return _tool_result(f"Failed to restart kernel: {exc}", {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(
         name="colab_execute",
         title="Execute Code on Colab GPU",
         description=(
             "Execute Python code (or shell commands via !cmd / %%bash) inside a running Google Colab "
-            "runtime's stateful Jupyter kernel (/content). Returns stdout, stderr, result value, "
-            "tracebacks, and paths to any saved plot images."
+            "runtime's stateful Jupyter kernel (/content). Automatically refreshes expired proxy tokens and "
+            "retries once on transient WebSocket/network disconnects. Redacts common secrets/tokens from output "
+            "by default (set redact_secrets=False to disable)."
         ),
     )
     async def colab_execute(
@@ -1360,6 +2023,7 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
         session_name: Optional[str] = None,
         timeout: float = 120.0,
         env: Optional[dict[str, str]] = None,
+        redact_secrets: bool = True,
     ) -> types.CallToolResult:
         try:
             res = await asyncio.to_thread(
@@ -1368,8 +2032,10 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
                 session_name=session_name,
                 timeout=timeout,
                 env=env,
+                redact=redact_secrets,
             )
-            parts = [f"[{res['session_name']} | {res['accelerator']} | {res['elapsed_ms']}ms]"]
+            reconn = " | auto-reconnected" if res.get("reconnected") else ""
+            parts = [f"[{res['session_name']} | {res['accelerator']} | {res['elapsed_ms']}ms{reconn}]"]
             if res["stdout"]:
                 parts.append(f"--- stdout ---\n{res['stdout'].rstrip()}")
             if res["result"]:
@@ -1394,7 +2060,8 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
         description=(
             "List, upload, download, or delete files inside a running Google Colab runtime "
             "(paths are relative to the container root '/', so Colab's /content directory is 'content/...', "
-            "e.g. remote_path='content/train.py'). Actions: 'list', 'upload', 'download', 'delete'."
+            "e.g. remote_path='content/train.py'). Actions: 'list', 'upload', 'download', 'delete'. "
+            "Automatically refreshes expired proxy tokens on transient errors."
         ),
     )
     async def colab_files(
@@ -1431,6 +2098,298 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
             return _tool_result(text, res)
         except Exception as exc:
             return _tool_result(f"File operation failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(
+        name="colab_bg_start",
+        title="Start Background Job on Colab",
+        description=(
+            "Start a detached long-running shell command in its own process group on the Colab runtime "
+            "(survives WebSocket disconnects and avoids MCP 3-minute tool timeouts — ideal for model downloads, "
+            "training runs, vLLM, or tunnels). Returns job_id, PID, and log path immediately."
+        ),
+    )
+    async def colab_bg_start(
+        command: str,
+        name: Optional[str] = None,
+        session_name: Optional[str] = None,
+        workdir: str = "/content",
+    ) -> types.CallToolResult:
+        try:
+            res = await asyncio.to_thread(
+                colab.bg_start,
+                command=command,
+                name=name,
+                session_name=session_name,
+                workdir=workdir,
+            )
+            j = res["job"]
+            text = (
+                f"Started background job [{j['job_id']}] ({j['name']}) on {res['session_name']}:\n"
+                f"PID: {j['pid']} | Log: {j['log_path']}\n"
+                f"Use colab_bg_status(job_id='{j['job_id']}') to inspect progress or colab_bg_stop to terminate."
+            )
+            return _tool_result(text, res)
+        except Exception as exc:
+            return _tool_result(f"Failed starting background job: {exc}", {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(
+        name="colab_bg_status",
+        title="Check Background Jobs on Colab",
+        description=(
+            "List all detached background jobs on a Colab runtime (when job_id is omitted), or inspect a specific "
+            "job's status, PID, exit code, and latest log tail (non-blocking)."
+        ),
+    )
+    async def colab_bg_status(
+        job_id: Optional[str] = None,
+        tail: int = 40,
+        session_name: Optional[str] = None,
+    ) -> types.CallToolResult:
+        try:
+            res = await asyncio.to_thread(
+                colab.bg_status,
+                job_id=job_id,
+                tail=tail,
+                session_name=session_name,
+            )
+            if job_id:
+                if not res.get("found"):
+                    return _tool_result(f"Background job '{job_id}' not found on {res['session_name']}.", res, is_error=True)
+                j = res["job"]
+                lines = [
+                    f"[{res['session_name']}] Job {j['job_id']} ({j['name']}) | status={j['status']} | pid={j['pid']} | uptime={j['uptime_seconds']}s"
+                ]
+                if j.get("exit_code") is not None:
+                    lines.append(f"Exit code: {j['exit_code']}")
+                if j.get("log_tail"):
+                    lines.append(f"--- log (last {tail} lines) ---\n{j['log_tail'].rstrip()}")
+                else:
+                    lines.append("(log is currently empty)")
+                return _tool_result("\n".join(lines), res)
+
+            jobs = res.get("jobs") or []
+            if not jobs:
+                return _tool_result(f"[{res['session_name']}] No background jobs recorded.", res)
+            lines = [f"[{res['session_name']}] Background jobs ({len(jobs)}):"]
+            for j in jobs:
+                lines.append(
+                    f"  - {j['job_id']} ({j['name']}) | {j['status']} | pid={j['pid']} | uptime={j['uptime_seconds']}s"
+                )
+            return _tool_result("\n".join(lines), res)
+        except Exception as exc:
+            return _tool_result(f"Failed inspecting background jobs: {exc}", {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(
+        name="colab_bg_stop",
+        title="Stop Background Job on Colab",
+        description=(
+            "Cleanly terminate a detached background job (its entire process group) on the Colab runtime "
+            "without disturbing the Jupyter kernel or other jobs."
+        ),
+    )
+    async def colab_bg_stop(
+        job_id: str,
+        session_name: Optional[str] = None,
+    ) -> types.CallToolResult:
+        try:
+            res = await asyncio.to_thread(colab.bg_stop, job_id=job_id, session_name=session_name)
+            if not res.get("found"):
+                return _tool_result(f"Background job '{job_id}' not found on {res['session_name']}.", res, is_error=True)
+            text = f"Stopped background job [{res['job_id']}] ({res.get('name')}, pid={res.get('pid')}) on {res['session_name']}."
+            return _tool_result(text, res)
+        except Exception as exc:
+            return _tool_result(f"Failed stopping background job: {exc}", {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(
+        name="colab_guardrails",
+        title="Configure Colab CU Guardrails & Auto-Release",
+        description=(
+            "View or configure automatic Compute Unit protection guardrails and watchdog rules: "
+            "min_balance_cu (auto-stop all GPUs when balance drops to/below this CU floor, e.g. 300), "
+            "max_spend_cu (auto-stop after spending N CU in this session), "
+            "idle_timeout_minutes (fixed idle shutdown minutes; 0 disables), "
+            "auto_idle_by_tier (True uses 60m for T4/L4/CPU and 30m for A100/G4/H100). "
+            "Actions: 'status', 'configure', 'extend', 'disable_all'."
+        ),
+    )
+    async def colab_guardrails(
+        action: str = "status",
+        min_balance_cu: Optional[float] = None,
+        idle_timeout_minutes: Optional[int] = None,
+        auto_idle_by_tier: Optional[bool] = None,
+        max_spend_cu: Optional[float] = None,
+        check_interval_seconds: Optional[int] = None,
+        extend_minutes: int = 30,
+        endpoint: Optional[str] = None,
+    ) -> types.CallToolResult:
+        try:
+            act = (action or "status").strip().lower()
+            current_bal: Optional[float] = None
+            try:
+                snap = await asyncio.to_thread(colab.sync_and_snapshot)
+                current_bal = (snap.get("usage") or {}).get("balance_cu")
+            except Exception:
+                pass
+
+            if act == "configure":
+                await asyncio.to_thread(
+                    guardrails.update_config,
+                    min_balance_cu=min_balance_cu if min_balance_cu is not None else ...,
+                    idle_timeout_minutes=idle_timeout_minutes if idle_timeout_minutes is not None else ...,
+                    auto_idle_by_tier=auto_idle_by_tier if auto_idle_by_tier is not None else ...,
+                    max_spend_cu=max_spend_cu if max_spend_cu is not None else ...,
+                    current_balance_cu=current_bal,
+                    check_interval_seconds=check_interval_seconds if check_interval_seconds is not None else ...,
+                )
+            elif act == "extend":
+                ext = await asyncio.to_thread(guardrails.extend_idle, extend_minutes, endpoint)
+                g_snap = await asyncio.to_thread(guardrails.get_status_snapshot, current_bal)
+                return _tool_result(
+                    f"Extended idle timer by +{ext['extra_minutes']}m for {ext['extended_count']} active runtime(s).\n"
+                    + _format_guardrails_line(g_snap),
+                    {"extended": ext, "guardrails": g_snap},
+                )
+            elif act == "disable_all":
+                await asyncio.to_thread(guardrails.disable_all)
+            elif act != "status":
+                raise ValueError("action must be one of: status, configure, extend, disable_all")
+
+            g_snap = await asyncio.to_thread(guardrails.get_status_snapshot, current_bal)
+            lines = [_format_guardrails_line(g_snap)]
+            if g_snap.get("last_check_at"):
+                lines.append(f"Last watchdog check: {g_snap['last_check_at']}")
+            if g_snap.get("last_trigger"):
+                t = g_snap["last_trigger"]
+                lines.append(f"Last auto-release trigger: [{t['rule']}] {t['reason']} at {t['timestamp']}")
+            bills = g_snap.get("recent_bills") or []
+            if bills:
+                lines.append(f"Recent session bills ({len(bills)}):")
+                for b in bills[:5]:
+                    spent = f"{b['spent_cu']:.2f} CU" if b.get("spent_cu") is not None else "n/a"
+                    lines.append(f"  - {b['timestamp'][:19]}Z | {b['accelerator']} ({b['name']}) | spent={spent} | {b['reason']}")
+            return _tool_result("\n".join(lines), {"guardrails": g_snap, "balance_cu": current_bal})
+        except Exception as exc:
+            return _tool_result(f"Guardrails operation failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(
+        name="colab_telemetry",
+        title="Live Colab GPU Telemetry",
+        description=(
+            "Query live hardware telemetry on a running Colab runtime: GPU name, VRAM used/total, "
+            "GPU utilization %, temperature °C, detected running LLM/Tunnel services, proxy request stats, "
+            "and active background job count."
+        ),
+    )
+    async def colab_telemetry(session_name: Optional[str] = None) -> types.CallToolResult:
+        try:
+            tele = await asyncio.to_thread(colab.get_telemetry, session_name=session_name, touch_activity=False)
+            lines = [f"[{tele['session_name']} | {tele['accelerator']}] Live Telemetry:"]
+            gpu = tele.get("gpu")
+            if gpu:
+                lines.append(
+                    f"  GPU: {gpu['name']} | VRAM: {gpu['vram_used_gb']:.2f}/{gpu['vram_total_gb']:.2f} GB ({gpu['vram_percent']}%) | "
+                    f"Util: {gpu.get('utilization_percent')}% | Temp: {gpu.get('temperature_c')}°C"
+                )
+            else:
+                lines.append("  GPU: nvidia-smi unavailable (CPU/TPU runtime)")
+            svcs = tele.get("services") or []
+            if svcs:
+                svc_str = ", ".join(f"{s['name']}{':' + str(s['port']) if s.get('port') else ''}" for s in svcs)
+                lines.append(f"  Running services: {svc_str}")
+            else:
+                lines.append("  Running services: none")
+            if tele.get("proxy_stats"):
+                ps = tele["proxy_stats"]
+                lines.append(f"  Proxy stats: {ps.get('requests', 0)} requests served (model={ps.get('canonical_model')})")
+            lines.append(f"  Background jobs: {tele.get('bg_jobs_running', 0)} running / {tele.get('bg_jobs_total', 0)} total")
+            return _tool_result("\n".join(lines), tele)
+        except Exception as exc:
+            return _tool_result(f"Telemetry probe failed: {exc}", {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(
+        name="colab_tunnel_config",
+        title="Manage Saved Cloudflare Tunnel Config",
+        description=(
+            "Check, save, or clear a persistent Cloudflare Named Tunnel hostname + token stored privately "
+            "(mode 0600) in plugin data. Actions: 'status', 'save', 'clear'. "
+            "Tip: Users can also enter their tunnel token directly in the Colab GPU panel's LLM Gateway tab "
+            "so the token never enters LLM chat history."
+        ),
+    )
+    async def colab_tunnel_config(
+        action: str = "status",
+        hostname: Optional[str] = None,
+        tunnel_token: Optional[str] = None,
+    ) -> types.CallToolResult:
+        try:
+            act = (action or "status").strip().lower()
+            if act == "save":
+                if not hostname or not tunnel_token:
+                    raise ValueError("Both hostname and tunnel_token are required for action='save'.")
+                summary = await asyncio.to_thread(tunnel_store.save, hostname, tunnel_token)
+                return _tool_result(f"Saved Cloudflare Named Tunnel privately for https://{summary['hostname']}.", {"tunnel": summary})
+            if act == "clear":
+                summary = await asyncio.to_thread(tunnel_store.clear)
+                return _tool_result("Cleared saved Cloudflare Named Tunnel configuration.", {"tunnel": summary})
+            if act == "status":
+                summary = await asyncio.to_thread(tunnel_store.get_public_summary)
+                text = (
+                    f"Saved Cloudflare Named Tunnel: https://{summary['hostname']}"
+                    if summary["configured"]
+                    else "No Cloudflare Named Tunnel configured yet."
+                )
+                return _tool_result(text, {"tunnel": summary})
+            raise ValueError("action must be one of: status, save, clear")
+        except Exception as exc:
+            return _tool_result(f"Tunnel config error: {exc}", {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(
+        name="colab_serve_llm",
+        title="Launch One-Click vLLM + Claude Code Gateway",
+        description=(
+            "Deploy a production-ready vLLM + Anthropic/OpenAI dual-protocol proxy (Claude Code compatible, "
+            "auto max_tokens clamping, single canonical model alias, x-api-key + Bearer auth) and optional "
+            "saved Cloudflare Named Tunnel as detached background jobs on an active Colab GPU."
+        ),
+    )
+    async def colab_serve_llm(
+        model_id: str,
+        served_model_name: str = "claude-opus-4-6",
+        max_model_len: Optional[int] = None,
+        dtype: str = "auto",
+        gpu_memory_utilization: Optional[float] = None,
+        extra_vllm_args: Optional[str] = None,
+        use_saved_tunnel: bool = True,
+        api_key: Optional[str] = None,
+        session_name: Optional[str] = None,
+    ) -> types.CallToolResult:
+        try:
+            res = await asyncio.to_thread(
+                colab.serve_llm,
+                model_id=model_id,
+                served_model_name=served_model_name,
+                max_model_len=max_model_len,
+                dtype=dtype,
+                gpu_memory_utilization=gpu_memory_utilization,
+                extra_vllm_args=extra_vllm_args,
+                use_saved_tunnel=use_saved_tunnel,
+                api_key=api_key,
+                session_name=session_name,
+            )
+            jobs = res["jobs"]
+            lines = [
+                f"Launched LLM Gateway on [{res['session_name']}] ({res['accelerator']}):",
+                f"  Model: {res['model_id']} -> advertised as '{res['served_model_name']}'",
+                f"  Config: dtype={res['dtype']}, max_model_len={res['max_model_len']}, gpu_util={res['gpu_memory_utilization']}",
+                f"  Endpoint: {res['endpoint_url']} ({res['tunnel_mode']})",
+                f"  Jobs: vllm={jobs['vllm']['job_id']}, proxy={jobs['proxy']['job_id']}"
+                + (f", tunnel={jobs['tunnel']['job_id']}" if jobs.get("tunnel") else ""),
+                "  Inspect startup logs with colab_bg_status(job_id='" + jobs["vllm"]["job_id"] + "').",
+                "\nClaude Code launch command:\n" + res["snippets"]["claude_code_cmd"],
+            ]
+            return _tool_result("\n".join(lines), res)
+        except Exception as exc:
+            return _tool_result(f"Failed launching LLM gateway: {exc}", {"error": str(exc)}, is_error=True)
 
     # ------------------------------------------------------------------
     # App-Only Tools (Hidden from LLM; called exclusively by the MCP App UI)
@@ -1486,6 +2445,56 @@ def build_server(data_dir: Path, ui_html_path: Path, oauth_config_path: Optional
         try:
             res = await asyncio.to_thread(colab.restart_kernel, session_name)
             return _tool_result("restarted", res)
+        except Exception as exc:
+            return _tool_result(str(exc), {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(name="app_save_tunnel_config", title="Save Cloudflare Tunnel Token Privately", meta=APP_ONLY)
+    async def app_save_tunnel_config(hostname: str, tunnel_token: str) -> types.CallToolResult:
+        try:
+            summary = await asyncio.to_thread(tunnel_store.save, hostname, tunnel_token)
+            return _tool_result("saved", {"tunnel": summary})
+        except Exception as exc:
+            return _tool_result(str(exc), {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(name="app_clear_tunnel_config", title="Clear Cloudflare Tunnel Config", meta=APP_ONLY)
+    async def app_clear_tunnel_config() -> types.CallToolResult:
+        try:
+            summary = await asyncio.to_thread(tunnel_store.clear)
+            return _tool_result("cleared", {"tunnel": summary})
+        except Exception as exc:
+            return _tool_result(str(exc), {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(name="app_update_guardrails", title="Update Guardrails Settings", meta=APP_ONLY)
+    async def app_update_guardrails(
+        min_balance_cu: Optional[float] = None,
+        idle_timeout_minutes: int = 0,
+        auto_idle_by_tier: bool = False,
+        max_spend_cu: Optional[float] = None,
+        check_interval_seconds: int = 60,
+    ) -> types.CallToolResult:
+        try:
+            snap = await asyncio.to_thread(colab.sync_and_snapshot)
+            bal = (snap.get("usage") or {}).get("balance_cu")
+            await asyncio.to_thread(
+                guardrails.update_config,
+                min_balance_cu=min_balance_cu,
+                idle_timeout_minutes=idle_timeout_minutes,
+                auto_idle_by_tier=auto_idle_by_tier,
+                max_spend_cu=max_spend_cu,
+                current_balance_cu=bal,
+                check_interval_seconds=check_interval_seconds,
+            )
+            after = await asyncio.to_thread(colab.sync_and_snapshot)
+            return _tool_result("updated", after)
+        except Exception as exc:
+            return _tool_result(str(exc), {"error": str(exc)}, is_error=True)
+
+    @mcp.tool(name="app_extend_idle", title="Extend Idle Countdown", meta=APP_ONLY)
+    async def app_extend_idle(extra_minutes: int = 30, endpoint: Optional[str] = None) -> types.CallToolResult:
+        try:
+            ext = await asyncio.to_thread(guardrails.extend_idle, extra_minutes, endpoint)
+            after = await asyncio.to_thread(colab.sync_and_snapshot)
+            return _tool_result("extended", {"extended": ext, **after})
         except Exception as exc:
             return _tool_result(str(exc), {"error": str(exc)}, is_error=True)
 
